@@ -18,6 +18,11 @@ import { uploadFile, deleteFile } from './lib/storage.js';
 console.log('[app.js] storage imported');
 dotenv.config();
 console.log('[app.js] dotenv configured');
+// Contact-form protection. Loaded after dotenv.config() because turnstile.js reads .env.
+const { checkSpam } = await import('./lib/spam.js');
+const { turnstileSiteKey, verifyTurnstile } = await import('./lib/turnstile.js');
+// This site's own domain names (current and former), used by the spam check.
+const OWN_HOSTS = ['skillupslovakia.com', 'skillsupslovakia.org', ...(process.env.SITE_HOSTS || '').split(',')].map(h => h.trim()).filter(Boolean);
 
 let db = null;
 let useDb = true; // enforce DB-only
@@ -420,6 +425,7 @@ const cspDefault = helmet.contentSecurityPolicy({
       'https://cdn.tiny.cloud',
       'https://www.google.com/recaptcha/',
       'https://www.gstatic.com/recaptcha/',
+      'https://challenges.cloudflare.com',
       "'unsafe-eval'" // allow eval on public pages to prevent library breakage
     ],
     // No 'unsafe-eval' here to keep public pages stricter
@@ -441,7 +447,7 @@ const cspDefault = helmet.contentSecurityPolicy({
     ],
     imgSrc: ["'self'", 'data:', 'blob:', 'https:'],
   connectSrc: ["'self'", 'https://cdn.tiny.cloud', 'https://cdn.jsdelivr.net'],
-    frameSrc: ["'self'", 'https://www.google.com', 'https://maps.google.com'],
+    frameSrc: ["'self'", 'https://www.google.com', 'https://maps.google.com', 'https://challenges.cloudflare.com'],
     workerSrc: ["'self'", 'blob:'],
     objectSrc: ["'none'"],
     baseUri: ["'self'"],
@@ -464,6 +470,7 @@ const cspAdmin = helmet.contentSecurityPolicy({
       'https://assets.tiny.cloud',
       'https://www.google.com/recaptcha/',
       'https://www.gstatic.com/recaptcha/',
+      'https://challenges.cloudflare.com',
       'blob:'
     ],
     styleSrc: [
@@ -486,7 +493,7 @@ const cspAdmin = helmet.contentSecurityPolicy({
     ],
     imgSrc: ["'self'", 'data:', 'blob:', 'https:', 'https://assets.tiny.cloud'],
   connectSrc: ["'self'", 'https://cdn.tiny.cloud', 'https://assets.tiny.cloud', 'https://cdn.jsdelivr.net'],
-  frameSrc: ["'self'", 'blob:', 'data:', 'https://www.google.com', 'https://maps.google.com', 'https://www.google.com/recaptcha/'],
+  frameSrc: ["'self'", 'blob:', 'data:', 'https://www.google.com', 'https://maps.google.com', 'https://www.google.com/recaptcha/', 'https://challenges.cloudflare.com'],
     workerSrc: ["'self'", 'blob:'],
     objectSrc: ["'none'"],
     baseUri: ["'self'"],
@@ -1442,6 +1449,10 @@ app.get('/page/:slug', async (req,res)=>{
                     <div class="col-12">
                       <div class="g-recaptcha" data-sitekey="${siteKey}"></div>
                     </div>` : ''}
+                    ${turnstileSiteKey ? `
+                    <div class="col-12">
+                      <div class="cf-turnstile" data-sitekey="${turnstileSiteKey}" data-theme="auto"></div>
+                    </div>` : ''}
                     <div class="col-12 d-grid">
                       <button class="btn btn-primary" type="submit"><i class="fas fa-paper-plane me-2"></i>${res.locals.t('sendMessage')}</button>
                     </div>
@@ -1452,7 +1463,8 @@ app.get('/page/:slug', async (req,res)=>{
           </div>
         </div>
       </section>${siteKey ? `
-      <script src="https://www.google.com/recaptcha/api.js" async defer></script>` : ''}`;
+      <script src="https://www.google.com/recaptcha/api.js" async defer></script>` : ''}${turnstileSiteKey ? `
+      <script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>` : ''}`;
     // Render hero above, and the content section below without default card wrapper; remove contact title
     return res.render('page', { 
       menu, 
@@ -1603,6 +1615,18 @@ app.post('/contact', async (req, res) => {
       }
     }
   } catch {}
+  // Cloudflare Turnstile (only when both keys are configured)
+  if (!(await verifyTurnstile(req.body['cf-turnstile-response'], req.ip))) {
+    try { await db.createContactMessage?.({ name, email, subject, message, lang, status: 'failed', error: 'turnstile_failed' }); } catch {}
+    return res.redirect(`/page/contact?lang=${lang}&success=0`);
+  }
+  // Spam filter: spam is stored (status "spam", reason in the error column, see /admin/messages)
+  // but not e-mailed; the visitor sees the normal confirmation.
+  const verdict = checkSpam({ name, email, subject, message }, OWN_HOSTS);
+  if (verdict.spam) {
+    try { await db.createContactMessage?.({ name, email, subject, message, lang, status: 'spam', error: verdict.reasons.join('; ') }); } catch {}
+    return res.redirect(`/page/contact?lang=${lang}&success=1`);
+  }
   // SMTP env
   const host = process.env.SMTP_HOST;
   const portEnv = parseInt(process.env.SMTP_PORT || '587', 10);
